@@ -1,6 +1,6 @@
 # KTrack – GPS Vehicle Tracking System
 
-> **Documentation update: 13 November 2026.** Describes the system as it is in `main`: firmware v5.0.0, two-step trip loading with saved OSRM road matches, 1-hour login sessions. All SQL migrations in `prisma/sql/` (001–005) are applied to the Neon database.
+> **Documentation update: 2 December 2026.** Describes the system as it is in `main`: firmware v5.0.0, two-step trip loading with saved OSRM road matches, 1-hour login sessions, and (since 27 Nov) the **KTrack** name in the UI, crash and geofence alert markers on the live and trip maps, and **See on Map** on the Alerts page. All SQL migrations in `prisma/sql/` (001–005) are applied to the Neon database; the latest changes needed no new migration.
 
 A vehicle tracking system with real hardware data: a custom ESP32 tracker (GPS + 4G LTE + accelerometer) sends its position over HTTPS to a backend, and a web dashboard shows live positions, daily trips and alerts.
 
@@ -38,6 +38,8 @@ There is no mock data anywhere. Everything the dashboard shows comes from the da
 | **Database** | Neon | Shared by both |
 | **Road matching** | OSRM (own server, or the public demo) | Snaps finished trip routes to roads |
 
+Sequence diagrams (device onboarding, live telemetry and alerts, OTA update) are in [`docs/SEQUENCE_DIAGRAMS.md`](docs/SEQUENCE_DIAGRAMS.md), with SVG/PNG exports in `docs/diagrams/`.
+
 ---
 
 # 🚀 Current System Status
@@ -51,6 +53,7 @@ Live Updates          → ✅ WebSocket push (falls back to 5 s refresh)
 Trips                 → ✅ One per tracker per Pakistan-local day, route points archived
 Trip Route Map        → ✅ Stored line shown at once, road-matched line swapped in when ready
 Alerts                → ✅ Crash + geofence, pushed live, stored, can be resolved
+Alerts on the Map     → ✅ Red (crash) / yellow (geofence) markers on live and trip maps, See on Map
 Geofences             → ✅ Polygons drawn on the map per tracker
 Location Sharing      → ✅ View-only viewers + expiring share links
 Firmware OTA          → ✅ Upload on the dashboard, served to trackers by the backend
@@ -145,7 +148,7 @@ Authorization: Bearer <device token>
  "crash":false,"recorded_at":"2026-11-13T16:50:41.545Z"}
 ```
 
-A crash record also carries `"peak_g": 3.42`. Older firmware also sent `created_at`; the backend accepts both.
+A crash record also carries `"peak_g": 3.42` (the confirmed impact strength); the backend accepts it but does not store it. Older firmware also sent `created_at`; the backend accepts and ignores it too.
 
 | Reply | Meaning |
 |---|---|
@@ -186,11 +189,34 @@ A tracker counts as **online** when a record arrived in the last 90 seconds. Pub
 
 ---
 
+## 🗺️ Maps and Alerts on the Map
+
+All maps use Leaflet with OpenStreetMap tiles and show only a small **© OpenStreetMap** credit in the bottom-right corner (required by the OSM tile policy; the "Leaflet" prefix is switched off, styled by the `ktrack-map` class in `app/globals.css`).
+
+**Live map** (`/dashboard/map`)
+- Vehicles from `VehicleMap`, updated over the WebSocket (or by polling).
+- **Alert markers** (`components/CrashMarkers.tsx`): a warning triangle with a pulsing ring where an alert was recorded. **Red** = crash, **yellow** = geofence alert. Clicking one shows the vehicle, time, speed, coordinates, whether it is resolved, and a link to the Alerts page.
+- The live map shows **unresolved** crash and geofence alerts that have a position. The alert list is re-read every 30 s and immediately when an `alert` message is pushed.
+- Layout: from 1280 px wide (`xl`) the trackers panel is a fixed 320 px column beside the map; on smaller screens it sits below the map. The map itself takes the remaining height.
+
+**See on Map** (Alerts page)
+- Each alert with a position has a **See on Map** button (on the card, on resolved alerts, and in the details sheet).
+- It opens `/dashboard/map?alertId=<id>`: the map zooms to the alert (zoom 16 or closer), opens its popup, and stops auto-fitting the fleet so the view stays on the alert. This works for resolved alerts too.
+
+**Trip map** (`/dashboard/map?tripId=…`)
+- Shows the crash and geofence alerts of that tracker recorded between the trip's start and end (or now, for today's trip).
+- The legend now sits **below** the map so it never covers the route, and counts them ("2 crashes on this trip", "1 geofence alert").
+- The map re-measures itself when its box changes size (`ResizeObserver`), so no grey tile gaps appear after a resize.
+
+The dashboard header and the sidebar header share one height (`--header-height: 64px`) so their bottom borders form one line.
+
+---
+
 ## 🔐 Authentication & Roles
 
 | Role | Who | Can do |
 |---|---|---|
-| **Fleet Administrator** | `admin@fleettrack.com` (detected by email) | Everything: all trackers, devices, customers, geofences, firmware |
+| **Fleet Administrator** | `admin@fleettrack.com` (detected by email; the address was kept when the app was renamed to KTrack. The backend reads it from `ADMIN_EMAIL`, the dashboard from `lib/auth.ts`) | Everything: all trackers, devices, customers, geofences, firmware |
 | **Vehicle Owner** | A customer with at least one tracker | Their own trackers: live map, trips, alerts, geofences, sharing |
 | **Invited Viewer** | A user with no tracker of their own and a vehicle shared with them | Live location of the shared vehicle only |
 
@@ -327,10 +353,11 @@ Put it behind HTTPS (e.g. Caddy or nginx), then set `OSRM_MATCH_BASE_URL=https:/
 | `lib/trips.ts` | Live trip SQL, rollup/archive, access filter, saved matches, `getTrip(session, id, mode)` |
 | `lib/trip-road-match.ts` | Trace cleaning, chunked OSRM matching, stitching, caching |
 | `lib/osrm.ts` | Which OSRM server is used, throttling and retries |
-| `hooks/mapPageClient.tsx` | Loads the trip, draws the stored line, runs the background match |
-| `components/TripHistoryMap.tsx` | Leaflet map used only for trip view |
+| `hooks/mapPageClient.tsx` | Loads the trip, draws the stored line, runs the background match; loads alerts and handles `?alertId=` |
+| `components/TripHistoryMap.tsx` | Leaflet map used only for trip view, legend below it |
 | `components/TripRouteLayer.tsx` | Draws the route, faded estimated sections, START/END |
-| `components/TripRouteLegend.tsx` | Route legend and "Matching to roads…" status |
+| `components/TripRouteLegend.tsx` | Route legend, crash/geofence counts and "Matching to roads…" status |
+| `components/CrashMarkers.tsx` | Crash (red) and geofence (yellow) alert markers, zoom to a focused alert |
 | `components/VehicleMap.tsx` | Live vehicle map |
 
 ### API response contract
@@ -415,6 +442,8 @@ GET  /api/firmware (A)   POST ?version=X (A)   DELETE ?version=X (A)
 
 Pages: `/` (login, forgot password), `/reset-password`, `/share/[token]`, and `/dashboard` with `map`, `trips`, `devices`, `customers`, `alerts`, `geofences`, `sharing`, `firmware`, `settings`.
 
+Map page links: `/dashboard/map?tripId=<id>&trackerId=<id>` (trip view, from Trips) and `/dashboard/map?alertId=<id>` (zoom to an alert, from **See on Map** on Alerts).
+
 ---
 
 ## 🧪 Running Locally and Testing Without the Hardware
@@ -447,6 +476,8 @@ Use the Render URL in `--url` to test the deployed backend.
 
 **Manual checks worth repeating after trip changes:** parked tracker (no jitter trip), today's trip, a completed day, a long trip (stored line first, then the road route), a 180+ s GPS gap, delayed offline uploads from yesterday, no OSRM configured, another owner's tracker (access denied), the Pakistan midnight boundary, and the live map after returning from a trip.
 
+**After map or alert changes:** send a record with `--crash` and check that the red marker appears on the live map without a reload; resolve it and check that it disappears from the live map; open **See on Map** on a resolved alert (the map zooms to it); open a trip that had a crash or geofence alert (marker on the route, count in the legend); resize the window across 1280 px (trackers panel moves beside/below the map).
+
 ---
 
 ## ⚠️ Known Limitations
@@ -460,6 +491,9 @@ Use the Render URL in `--url` to test the deployed backend.
 - The in-memory OSRM caches are per server instance and are lost on restart; saved matches in the database are not.
 - Login sessions last 1 hour and are not extended while the user is active.
 - Archived trip points are kept indefinitely; review data retention and backups before large-scale use.
+- Alert markers come from `GET /api/alerts`, which returns the newest 500 alerts the user may see. A trip older than those 500 alerts shows no markers, and **See on Map** for such an old alert opens the map without zooming. A date filter on the API would fix this.
+- `final_firmware.ino`'s top comment still says "v4.7.0" while `FW_VERSION` is `5.0.0`; OTA uses `FW_VERSION`. Update the comment with the next firmware change.
+- Some internal names still use the old FleetTrack name: the admin email `admin@fleettrack.com` and the theme storage key `fleettrack-theme`. Changing them would need a database update and would reset users' saved theme, so they were left as they are.
 
 ---
 
@@ -474,7 +508,7 @@ ORM        → Prisma (+ raw SQL for PostGIS and trips)
 Auth       → JWT cookie (1 h); bcrypt for passwords and device tokens
 Email      → Resend (password-reset links)
 Live       → WebSocket (wss), 5 s polling fallback
-Map        → Leaflet / React Leaflet, OpenStreetMap tiles
+Map        → Leaflet / React Leaflet, OpenStreetMap tiles, crash/geofence alert markers
 Routing    → OSRM Match (own server or public demo) for trip road matching
 Tracker    → ESP32 + MPU-6050 + SIMCom A7608E-H, firmware v5.0.0 (final_firmware.ino)
 ```

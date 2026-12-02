@@ -4,13 +4,14 @@ K-Track is a vehicle GPS tracker built around an **ESP32**, an **MPU6050** motio
 
 This README documents the whole system as it stands now, how it got here version by version, and every problem hit and fixed along the way.
 
-> **Status (9 Oct 2026)**
-> - **Deployed and working end to end.** The backend runs on Render at `https://ktrack-backend.onrender.com`. Tracker `TRK-0001` is registered on the dashboard, sends a record every 5 s to Render, and shows on the dashboard's live map.
-> - **Crash alert confirmed:** a record with `crash: true` from `TRK-0001` was stored as an alert on 9 Oct 2026 (12:17:35 UTC).
-> - Firmware source: **`FW_VERSION` 3.6.2**. Both URLs point at Render, and the device token is in `secrets.h` (§4.1). The version running on the tracker should be read from the `[SYS]` line of the Serial Monitor; it isn't recorded here.
-> - **First successful OTA update, 29 Sep 2026:** the tracker went from 3.3.0 to 3.4.0 over the air (443,792-byte image, 19 pieces of 24 KB), through the dev tunnel. OTA through Render has not been tested yet.
-> - Backend: **`tracker-api.js`** (Node.js) stores records in the PostgreSQL/PostGIS database, serves OTA, pushes live updates to the dashboard (the Next.js app in the repo root, on Vercel), and prints every received record to the log (§5.4). See §5.
-> - **v4.0.0** (the simpler rewrite described in §7) is not in this repository.
+> **Status (2 Dec 2026)**
+> - **Current firmware: `final_firmware.ino` in the repo root, `FW_VERSION` 5.0.0** (added 13 Nov 2026). It is summarised in §4.0. The tracker's identity (device ID + token) is provisioned over the Serial Monitor into NVS, so `secrets.h` is no longer used by it.
+> - The two sketches **in this folder are older 3.6.x versions** kept for reference: `esp32_sim7608_gps_tracker.ino` (3.6.6) and `firmware-v11.ino` (3.6.5). §4.1–§4.10 describe that 3.6 generation.
+> - **Deployed and working end to end.** The backend runs on Render at `https://ktrack-backend.onrender.com`. Tracker `TRK-0001` is registered on the dashboard, sends a record every 3 s (firmware 5.0.0) to Render, and shows on the dashboard's live map.
+> - **Crash alert confirmed:** a record with `crash: true` from `TRK-0001` was first stored as an alert on 9 Oct 2026 (12:17:35 UTC). Crash and geofence alerts are now also drawn on the dashboard's live and trip maps (red and yellow markers, "See on Map" on the Alerts page); that is a dashboard change only, the backend is unchanged.
+> - **First successful OTA update, 29 Sep 2026:** the tracker went from 3.3.0 to 3.4.0 over the air (443,792-byte image, 19 pieces of 24 KB), through the dev tunnel. For Render the manifest is sent as a binary reply so its `Content-Length` survives (§9, E37).
+> - Backend: **`tracker-api.js`** (Node.js) stores records in the PostgreSQL/PostGIS database, serves OTA, pushes live updates to the dashboard (the Next.js app in the repo root, on Vercel), and prints every received record and every OTA request to the log (§5.4). See §5. It has not changed since 9 Oct 2026.
+> - **v4.0.0** (the simpler rewrite described in §7) and **v4.0.1** (`firmware.cpp`) are no longer in this repository; v5.0.0 replaced them.
 
 ---
 
@@ -19,7 +20,7 @@ This README documents the whole system as it stands now, how it got here version
 1. [Files in this folder](#1-files-in-this-folder)
 2. [System architecture](#2-system-architecture)
 3. [Hardware, wiring and flash layout](#3-hardware-wiring-and-flash-layout)
-4. [Firmware reference (v3.6.2)](#4-firmware-reference-v362)
+4. [Firmware reference](#4-firmware-reference) (§4.0 current v5.0.0, §4.1–4.10 v3.6.x)
 5. [Backend reference (`tracker-api.js`)](#5-backend-reference-tracker-apijs)
 6. [How to run, flash and update](#6-how-to-run-flash-and-update)
 7. [Firmware version history](#7-firmware-version-history)
@@ -35,9 +36,11 @@ This README documents the whole system as it stands now, how it got here version
 
 | File / folder | What it is | Status |
 |---|---|---|
-| `esp32_sim7608_gps_tracker.ino` | Tracker firmware (Arduino sketch, ~1,900 lines) | **Current**, v3.6.2 |
-| `secrets.h` | The tracker's device token (`AUTH_TOKEN`), included by the sketch | Keep private; it is in `.gitignore` |
-| `secrets.example.h` | Template for `secrets.h` | Copy it to `secrets.h` and put the token in |
+| `../final_firmware.ino` (repo root) | Tracker firmware (Arduino sketch, ~1,970 lines) | **Current**, v5.0.0 (§4.0) |
+| `esp32_sim7608_gps_tracker.ino` | Earlier tracker firmware (~1,950 lines) | Old, v3.6.6 (§4.1–4.10) |
+| `firmware-v11.ino` | Earlier tracker firmware (~1,930 lines) | Old, v3.6.5 |
+| `secrets.h` | The tracker's device token (`AUTH_TOKEN`), included by the 3.6.x sketches | Keep private; it is in `.gitignore`. Not used by v5.0.0 |
+| `secrets.example.h` | Template for `secrets.h` | Only for the 3.6.x sketches |
 | `tracker-api.js` | Backend: telemetry ingest into the database, OTA download, live WebSocket push | **Current** |
 | `package.json` | Its dependencies: `pg`, `ws`, `bcryptjs`, `jsonwebtoken` | Run `npm install` once |
 | `.env` | `DATABASE_URL=…` and `JWT_SECRET=…`, read automatically by `tracker-api.js` when run locally. On Render these are set in the Environment tab | Keep private, never commit |
@@ -118,9 +121,28 @@ The firmware lives in app0/app1, not in the 1,408 KB data partition, so the buff
 
 ---
 
-## 4. Firmware reference (v3.6.2)
+## 4. Firmware reference
 
-### 4.1 Configuration (top of the sketch)
+### 4.0 Current firmware: v5.0.0 (`final_firmware.ino`, repo root)
+
+Same hardware, wiring, board settings and flash layout as §3. What differs from the 3.6 generation described in §4.1–4.10:
+
+| Area | v5.0.0 |
+|---|---|
+| **Identity** | Not in the source. Once per tracker, in the Serial Monitor (115200, line ending *Newline*): `provision <device_id> <auth_token>`. Stored in NVS (namespace `ktrack`), which OTA updates don't touch. Nothing is recorded or sent until it is set. |
+| **Recording** | A GPS record every **3 s** while the backend answers, every **30 s** while it doesn't. Status report every 3 s. |
+| **Sending** | Every record is written to the flash buffer **first**, then sent oldest-first, one HTTPS POST per record (up to 3 per loop pass). 2xx removes it, 400 drops it, anything else keeps it and pauses sending for **10 s**. There is no separate "online/offline" mode with dropped live records any more. |
+| **Buffer** | `/kbuf` JSON-Lines files, 1 MB cap, ~120 B per record → **8,800 records** (88 × 100). At 30 s per record that is ~73 hours. |
+| **Buffer full** | Only when the backend is also down: **deep sleep 1 min**, then boot and try again (delivered → stay awake and drain). |
+| **Crash detection** | Impact = \| \|a\| − 1 g \| above **2.5 g** on 2 samples in a row (20 ms), then **confirmed** only if GPS speed drops below **5 km/h within 10 s**; otherwise it is logged as a pothole/bump and ignored. Impacts within 5 s of an alert are ignored. The confirmed record carries `crash: true` and `peak_g`. |
+| **MPU calibration** | Saved in NVS and reused at boot (5 s calibration only if none is saved; keep the vehicle still). `calibrate` in the Serial Monitor redoes it. Accepted only if the rest strength is 0.9–1.1 g and gyro bias is under 0.2 rad/s. |
+| **Payload** | `device_id, latitude, longitude, speed, crash, [peak_g,] recorded_at`. No `created_at`. |
+| **Modem** | UART moved to **460,800 baud** after start-up (`AT+IPR`, a factory modem is found at 115,200). TLS: `sslversion 4`, `authmode 0` (certificate not verified). POST waits 30 s, GET 60 s. |
+| **OTA** | Checked every minute; **48 KB** Range pieces; SHA-256 and trial boot with rollback as before. Installs when parked (< 3 km/h), CSQ ≥ 10 and no crash being confirmed. Unlike 3.6, the buffer does **not** have to be empty. |
+
+Known gaps in v5.0.0: the sketch's top comment says "v4.7.0" while `FW_VERSION` is 5.0.0 (same problem as E16), and the v4.0.1 modem data-session reset after repeated `-4`/`7xx` errors is not in it (E26).
+
+### 4.1 Configuration (top of the 3.6 sketch)
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -382,7 +404,7 @@ The `.env` loader never overrides a variable already set in the real environment
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `POST /api/tracker-data` | Bearer device token | Ingest one record, or a batch (JSON array or `{"device_id":…,"records":[…]}`, max 256 KB / 500 records, processed oldest first). Replies **201** stored, **200** `stored:false` (duplicate or unusable record), **400**, **401**, **403** |
-| `GET /api/firmware/latest` | Bearer device token | `{"version","url","size","sha256"}` for the highest version uploaded on the dashboard, or 404 before any upload. The `url` host comes from `X-Forwarded-Host` (or `Host`) |
+| `GET /api/firmware/latest` | Bearer device token | `{"version","url","size","sha256"}` for the highest version uploaded on the dashboard, or 404 before any upload. Sent as `application/octet-stream` (JSON text) so Render keeps the `Content-Length` (E37). The `url` host comes from `X-Forwarded-Host` (or `Host`) |
 | `GET /firmware/<file>.bin` | Bearer device token | Serves the image from the database. Honours `Range: bytes=a-b` **or** `?range=a-b` with **206** and `Content-Range`. 416 if out of range. 200 for the whole file |
 | `WS /ws?token=<ticket>` | Ticket from the dashboard | Live `position` and `alert` messages for one logged-in dashboard user |
 | `GET /`, `GET /healthz` | none | `{"ok":true}` for Render's health check |
@@ -413,7 +435,8 @@ A record with no usable position or time is answered **200 `stored:false`**, not
   - The word after the tracker ID is `stored`, `duplicate` or `discarded`.
   - An unknown device or wrong token prints `[DATA] <id> rejected: unknown device or invalid token`.
   - The device token is never printed.
-  - At one record every 5 s this is about 17,000 lines a day per tracker.
+  - At one record every 3 s (firmware 5.0.0) this is about 28,800 lines a day per tracker while it is driving.
+- **Every OTA request is printed** too: `[OTA] update check: latest is 5.0.0` (or `no firmware uploaded yet`) and `[OTA] download firmware-5.0.0.bin: bytes a-b of N`.
 - **Restart after editing.** Node doesn't reload a running script when the file changes.
 
 ---
@@ -440,11 +463,17 @@ A record with no usable position or time is answered **200 `stored:false`**, not
 - **Deploying a change:** push to `main`; Render redeploys the service. The tracker fails a few sends during the restart and then recovers.
 - **Watching the data:** the service's **Logs** tab shows one `[DATA]` line per record (§5.4).
 - **Checking a token:** `GET /api/firmware/latest` with the tracker's `Authorization: Bearer` header answers 401 for a token that isn't registered, and 404 or 200 for one that is.
-- **Free plan:** the service sleeps when idle; a tracker reporting every 5 s keeps it awake. Firmware images are in the database, so nothing is lost on a restart.
+- **Free plan:** the service sleeps when idle; a tracker reporting every 3 s keeps it awake. Firmware images are in the database, so nothing is lost on a restart. The first request after a sleep can take longer than the firmware's 30 s wait; that record stays in the buffer and is sent again.
 
 ### 6.3 Flashing over USB
 
-1. Open **`esp32_sim7608_gps_tracker.ino`** (not an older copy such as `firmware_v9.ino`) and check the IDE settings in §3.
+**v5.0.0 (current):**
+1. Open **`final_firmware.ino`** from the repo root and check the IDE settings in §3.
+2. Upload, then open the Serial Monitor at 115200 with line ending **Newline**.
+3. Provision the tracker once: `provision TRK-0001 <device token>`, using the Tracker ID and Device Token registered on the dashboard's Devices page. Keep the vehicle still for the first 5 s calibration (it is then saved).
+
+**3.6.x (old sketches in this folder):**
+1. Open **`esp32_sim7608_gps_tracker.ino`** and check the IDE settings in §3.
    - `secrets.h` must be in the same folder with this tracker's token. For a new tracker, copy `secrets.example.h` to `secrets.h` and paste the Device Token generated on the dashboard's Devices page.
    - `DEVICE_ID` must equal the Tracker ID registered there.
 2. Upload, then open the Serial Monitor at 115200. Keep the vehicle still for the 5 s calibration.
@@ -456,9 +485,9 @@ A record with no usable position or time is answered **200 `stored:false`**, not
    - **Never** upload `*.merged.bin`: it's the 4 MB bootloader + partition table + app image for USB flashing.
    - Don't upload `*.bootloader.bin`, `*.partitions.bin`, `boot_app0.bin`, `.elf`, `.map` or `*_flashed.bin` either.
 3. **Upload it.** On the dashboard, open **Firmware** (admin), enter the **same version** as `FW_VERSION` and choose the file.
-4. **Wait for the tracker.** It installs at its next check (every minute), once parked with CSQ ≥ 10 and an **empty buffer**.
+4. **Wait for the tracker.** It installs at its next check (every minute), once parked with CSQ ≥ 10 (3.6.x also needs an **empty buffer**; 5.0.0 does not).
 5. **Watch the Serial Monitor for:**
-   - `[OTA] 24576 / N bytes …`
+   - `[OTA] <bytes> / N bytes …`
    - the reboot
    - `[BOOT] firmware 3.4.1 running from slot 'app1'`
    - `update ACCEPTED`
@@ -589,12 +618,28 @@ Installed on the tracker over the air on 29 Sep 2026 (an early build without the
 - **Compile check:** 441,273 B of program storage (33%) and 25,888 B of global RAM (7%).
 - **Tests:** the backend served a 441,273-byte image as four 128 KB `?range=` pieces that rejoined byte-for-byte, and it kept the newest record when older backlog records arrived. The OTA download test passes.
 
-### v3.6.2 (current source, 9 Oct 2026)
+### v3.6.2 (9 Oct 2026)
 
 - **Backend host is Render.** `TELEMETRY_URL` and `OTA_MANIFEST_URL` point at `https://ktrack-backend.onrender.com`. The dev tunnel address is kept in a comment for local testing.
 - **Token moved to `secrets.h`.** `AUTH_TOKEN` is no longer in the sketch, so the token isn't pushed with the code. `secrets.example.h` is the template.
 - **In use:** tracker `TRK-0001` is registered on the dashboard and sends to Render; its records and a crash alert were stored on 9 Oct 2026.
 - What else changed between 3.6.0 and 3.6.2 was not written down. The reference in §4 describes 3.6.0 behaviour and should be checked against the sketch.
+
+### v3.6.5 (`firmware-v11.ino`) and v3.6.6 (`esp32_sim7608_gps_tracker.ino`, Oct–Nov 2026)
+
+- **3.6.6 (9 Oct 2026):** `[OTA] postponed` names the condition that blocks the update (no GPS fix, vehicle moving, weak network, crash pending, buffer not empty).
+- **6 Nov 2026:** the manifest reader prints why it failed (`could not start the update check`, `no firmware uploaded on the server yet` on 404, `manifest is not valid`); a non-2xx `+HTTPACTION` line is printed as `[HTTP] modem answered '…'`; the POST wait went from 30 s to **60 s** to cover a Render wake-up. `firmware-v11.ino` (3.6.5, 30 s POST wait) was added alongside as a copy.
+
+### v4.0.1 (`firmware.cpp`, 9 Nov 2026, since removed)
+
+Fixed a tracker stuck on `-4` and then `706` errors. The first request after boot often reached Render while it was waking up; the 30 s wait ran out (`-4`) and the session was closed while the modem was still mid-request, leaving its socket broken so every later request failed with 706.
+- Wait **90 s** for `+HTTPACTION` on POST and GET.
+- Set the modem's `CONNECTTO`/`RECVTO` below that so the modem always reports first.
+- After a `-4`, or two `7xx` errors in a row, reset the mobile data session (`AT+CGACT` off/on) and re-apply TLS, at most once a minute.
+
+### v5.0.0 (`final_firmware.ino`, repo root, 13 Nov 2026, **current**)
+
+Replaced `firmware.cpp`. Device ID and token provisioned over serial into NVS instead of being in the source, MPU calibration saved in NVS, crash confirmation (impact then stop) with `peak_g`, every record buffered before it is sent, 3 s / 30 s recording, deep sleep when the buffer is full and the backend is down, 48 KB OTA pieces, 460,800-baud modem link. Details in §4.0. The v4.0.1 data-session reset and 90 s waits were **not** carried over (30 s POST wait).
 
 ### v4.0.0 (`version_4/version_4.ino`, simple rewrite, 29 Sep 2026)
 
@@ -642,7 +687,8 @@ A beginner-style rewrite of 3.6 in its own sketch folder. The 3.x file stays as 
 | 28–29 Sep 2026 fixes | `PORT` from the environment again (it had been hardcoded) · OTA page text (5 min, not 6 h; version example) · `X-Forwarded-Host` for the download link · **SSE live page restored** · `received_at` + `delay_ms` (PKT, then UTC) · **`Content-Length` on every reply** · **merged-header split** + `?range=` support |
 | 29 Sep 2026 (with firmware 3.6.0) | `delay_ms` removed · **"latest" = newest `recorded_at`**, so backlog records don't overwrite the live position |
 | 3 Oct 2026 (integration with the dashboard) | **Records stored in PostgreSQL/PostGIS** (Neon) · per-device tokens checked against bcrypt hashes (the shared `TRACKER_API_KEY` is gone) · duplicate and batch handling · crash and geofence alerts · **WebSocket push** to the dashboard · OTA images read from the database (uploaded on the dashboard) · the open test page, `/events`, `/ota` and `GET /api/tracker-data` removed |
-| 9 Oct 2026 | Deployed on Render as `ktrack-backend` · every received record printed as a `[DATA]` line, and rejected requests logged (§5.4) |
+| 9 Oct 2026 | Deployed on Render as `ktrack-backend` · every received record printed as a `[DATA]` line, and rejected requests logged (§5.4) · every update check and download piece printed as an `[OTA]` line · the manifest sent as `application/octet-stream` so Render keeps its `Content-Length` (E37) |
+| Oct–Dec 2026 | No backend code changes. Firmware 5.0.0's extra `peak_g` field is accepted and ignored. Dashboard-side changes (trips, road matching, sharing links, alert markers on the map, KTrack rename) are documented in the root `README.md` |
 
 ---
 
@@ -774,7 +820,8 @@ Each entry lists the symptom, the cause, the fix, and whether it's resolved.
   - A new TLS connection opened every 5 s.
   - The Jazz data bundle running out (DNS keeps working while connections are blocked).
 - **Why the relay is in India:** the tunnel region is chosen by the host laptop's location, and it can't be changed in VS Code.
-- **Actions:** check the data balance; power-cycle the whole board (the modem keeps its state across an ESP32 reset); try Render in Singapore. ⏳ **Open.** Suggested firmware changes (not yet implemented): reset the PDP context after repeated 7xx errors, and keep one connection open.
+- **Actions:** check the data balance; power-cycle the whole board (the modem keeps its state across an ESP32 reset); try Render in Singapore. The tracker now sends to Render (Singapore).
+- **Firmware:** v4.0.1 reset the PDP context after a `-4` or repeated 7xx errors (§7). ⚠️ v5.0.0 does not have that reset; it keeps the record and retries every 10 s. Keeping one connection open is still not implemented.
 
 **E32. Buffered records were lost during a drain that failed.**
 - **Cause:** by design, while **online** a backlog record that fails is skipped so the backlog keeps moving. Up to 5 records per failure run are lost this way.
@@ -822,6 +869,10 @@ Each entry lists the symptom, the cause, the fix, and whether it's resolved.
   - The backend keeps the record with the newest `recorded_at` as "latest".
 - **Trade-off:** a crash in a place with no fix (e.g. a tunnel) reaches the backend only when a fix returns, with that position. The Serial Monitor prints it straight away. ✅
 
+**E37. Through Render the tracker read the manifest as 0 bytes again.**
+- **Cause:** Render's edge re-sends JSON replies chunked, dropping `Content-Length`, so the modem reported a 0-byte body (as in E27).
+- **Fix:** `/api/firmware/latest` sends the same JSON text with `Content-Type: application/octet-stream`, which Render passes through with its `Content-Length`. ✅
+
 **E31. Unclear which of the build files to upload.**
 - **Answer:** `<sketch>.ino.bin` (the app image). Not `merged.bin`, which is the 4 MB full-flash image and is rejected by the 1,200 KB cap. ✅
 
@@ -848,10 +899,10 @@ Each entry lists the symptom, the cause, the fix, and whether it's resolved.
 ## 11. Known limitations and open items
 
 **Open or needing action**
-- **Code 714 connection failures** (E26) were seen through the dev tunnel's India relay. The tracker now sends to Render, so that relay is no longer in the path; watch whether 714 still appears, and consider a PDP reset after repeated 7xx errors.
+- **Code 714 connection failures** (E26) were seen through the dev tunnel's India relay. The tracker now sends to Render, so that relay is no longer in the path; watch whether 714 still appears. v5.0.0 has no PDP reset after repeated 7xx errors (v4.0.1 had one).
 - **The laptop clock must be synced** (E24) only when the backend runs locally.
-- **OTA through Render** has not been tested yet.
-- **Sketch header label** still says v3.6.0 (E16).
+- **OTA through Render:** the manifest fix (E37) was made for it, but a complete over-the-air install through Render has not been recorded in this document. Record it here once confirmed.
+- **Sketch header label** in `final_firmware.ino` says v4.7.0 while `FW_VERSION` is 5.0.0 (E16).
 - **Upload `.bin` files with the matching version** (E30).
 
 **Firmware**
@@ -859,7 +910,7 @@ Each entry lists the symptom, the cause, the fix, and whether it's resolved.
 - **Connection per record:** each record opens a new TLS connection. This costs data and time and exposes each record to connection failures. A kept-open socket (`AT+CCHOPEN`/`CCHSEND`) would fix all three but is a rewrite of the send path.
 - **Certificates:** `authmode 0` means the modem doesn't verify the server's certificate. For production, load a CA certificate and use `authmode 1`. The steps, and restricting TLS to 1.2, are written up in `future-improvements.txt` in the repo root.
 - **Modem power:** the modem isn't put to sleep during the ESP32's light sleep (~17–20 mA idle).
-- **Crash detection pauses** while the buffer is full (light sleep stops both cores).
+- **Crash detection pauses** while the buffer is full (3.6: light sleep stops both cores; 5.0.0: deep sleep 1 min, only when the backend is also down).
 - **Silent sensor reset:** the MPU recovery can't detect it (a periodic read-back of `PWR_MGMT_1` would).
 - **OTA "parked" check:** a single speed reading under 3 km/h. Production should require several minutes stationary.
 - **Arrival order:** live records can arrive before older buffered records while catching up (timestamps are intact).
@@ -869,7 +920,7 @@ Each entry lists the symptom, the cause, the fix, and whether it's resolved.
 - **Token lookup for OTA:** the update check has no device ID, so the token is compared with every active tracker's hash. Fine for a small fleet; a large one would want the device ID in the request.
 - **One process:** live pushes reach only the dashboards connected to this process, so the backend must run as a single instance.
 - **TLS isn't enforced by the app itself** (the edge provides it).
-- **Geofence checks use points only:** a crossing is detected when one point is inside a zone and the previous one outside. At 30 km/h the tracker moves ~42 m between 5 s records, so a zone narrower than that can be crossed without either point landing inside it, and no alert is raised. Checking the line between the two points (`ST_Intersects` on the segment) would close this gap.
+- **Geofence checks use points only:** a crossing is detected when one point is inside a zone and the previous one outside. At 30 km/h the tracker moves ~25 m between 3 s records (~42 m at the older 5 s), so a zone narrower than that can be crossed without either point landing inside it, and no alert is raised. Checking the line between the two points (`ST_Intersects` on the segment) would close this gap.
 
 **Differences from the proposal document**
 - **WebSocket:** implemented (`/ws`).
